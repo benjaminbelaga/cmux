@@ -1,0 +1,231 @@
+From c8a9d461613ef678493c69239bd896ed5bae4974 Mon Sep 17 00:00:00 2001
+From: Benjamin Belaga <b@yoyaku.fr>
+Date: Sat, 21 Nov 2026 21:40:39 +0000
+Subject: [PATCH] cmux-tui: exit the attach client when its terminal disappears
+
+A `cmux-tui attach --session cmux` client whose SSH session drops keeps
+its slave pty after the master is gone. That descriptor stays readable
+forever while every read returns EOF, so the vendored crossterm mio event
+source spun in its TTY read loop instead of ever reporting an error: the
+input thread never failed, `HostInputFailed` never reached the event loop,
+and the client burned a core until it was killed by hand. On
+`yoyaku-orbit-ben-1` that was 11-13 orphaned clients at ~90% CPU each for
+18-39h.
+
+`read_tty_until_idle` now returns the terminal error instead of retrying
+it: `Ok(0)` becomes `UnexpectedEof`, and any error other than
+`WouldBlock` or `Interrupted` is propagated. The error reaches the input
+thread, which fails the ingress, so the client logs one line and exits
+non-zero. `SIGHUP` was already handled.
+
+The extracted helper lets the regression test drive the loop with a stub
+reader, so the vanished-terminal condition is reproduced without a pty:
+a reader returning `EIO` once must return that error, not spin.
+
+Tested: vendor crossterm lib tests, `-- tty_read` (4 passed), full vendor
+lib suite (106 passed, 7 ignored). Red on the base semantics: the two new
+terminal-loss tests fail with "terminal read was retried after EIO"/"after
+EOF".
+
+Risk: a terminal that reports a non-WouldBlock error now ends the input
+thread instead of being ignored, which surfaces as an existing
+`host terminal input failed` diagnostic rather than a silent hang.
+Rollback: revert this commit; no data or config change is involved.
+---
+ cmux-tui/vendor/crossterm/CMUX_PATCH.md       |   9 ++
+ .../crossterm/src/event/source/unix/mio.rs    | 151 +++++++++++++++---
+ 2 files changed, 135 insertions(+), 25 deletions(-)
+
+diff --git a/cmux-tui/vendor/crossterm/CMUX_PATCH.md b/cmux-tui/vendor/crossterm/CMUX_PATCH.md
+index 1e7c8c868ff..9326c199dbd 100644
+--- a/cmux-tui/vendor/crossterm/CMUX_PATCH.md
++++ b/cmux-tui/vendor/crossterm/CMUX_PATCH.md
+@@ -8,3 +8,12 @@ The cmux patch adds `EnhancedKeyEvent`, preserves those fields in the Unix
+ parser, and keeps the original `KeyEvent` identity and modifiers intact. Remove
+ the patch when [crossterm-rs/crossterm#968](https://github.com/crossterm-rs/crossterm/issues/968)
+ ships in the Crossterm version used by cmux.
++
++The patch also makes the Unix `mio` event source report a vanished terminal.
++Upstream `read_tty_until_idle` (`src/event/source/unix/mio.rs`) discards `Ok(0)`
++and every error kind other than `WouldBlock`/`Interrupted`, so a PTY whose peer
++is gone stays readable and the read loop retries forever. cmux returns the
++`EIO`/`ENXIO` error and an `UnexpectedEof` error instead, which lets the input
++thread exit; an `attach` client whose SSH session dropped then reports a host
++input failure and exits instead of spinning at 100% CPU. Drop this half when
++upstream stops retrying on those errors.
+diff --git a/cmux-tui/vendor/crossterm/src/event/source/unix/mio.rs b/cmux-tui/vendor/crossterm/src/event/source/unix/mio.rs
+index 6d19e0c5ca0..828e556985e 100644
+--- a/cmux-tui/vendor/crossterm/src/event/source/unix/mio.rs
++++ b/cmux-tui/vendor/crossterm/src/event/source/unix/mio.rs
+@@ -92,31 +92,11 @@ impl EventSource for UnixInternalEventSource {
+             for token in self.events.iter().map(|x| x.token()) {
+                 match token {
+                     TTY_TOKEN => {
+-                        loop {
+-                            match self.tty_fd.read(&mut self.tty_buffer) {
+-                                Ok(read_count) => {
+-                                    if read_count > 0 {
+-                                        self.parser.advance(
+-                                            &self.tty_buffer[..read_count],
+-                                            read_count == TTY_BUFFER_SIZE,
+-                                        );
+-                                    }
+-                                }
+-                                Err(e) => {
+-                                    // No more data to read at the moment. We will receive another event
+-                                    if e.kind() == io::ErrorKind::WouldBlock {
+-                                        break;
+-                                    }
+-                                    // once more data is available to read.
+-                                    else if e.kind() == io::ErrorKind::Interrupted {
+-                                        continue;
+-                                    }
+-                                }
+-                            };
+-
+-                            if let Some(event) = self.parser.next() {
+-                                return Ok(Some(event));
+-                            }
++                        let Self { tty_fd, tty_buffer, parser, .. } = self;
++                        if let Some(event) =
++                            read_tty_until_idle(|buffer| tty_fd.read(buffer), tty_buffer, parser)?
++                        {
++                            return Ok(Some(event));
+                         }
+                     }
+                     SIGNAL_TOKEN => {
+@@ -158,6 +138,42 @@ impl EventSource for UnixInternalEventSource {
+     }
+ }
+ 
++/// Drains the terminal until it would block, returning the first parsed event.
++///
++/// `read` reports readiness, so it is only called while the descriptor is
++/// readable. A terminal whose PTY has disappeared stays readable forever while
++/// every read returns `EIO`/`ENXIO` (or `0` for EOF): without treating those as
++/// errors this loop spins at full CPU and the caller never regains control, so
++/// an attach client whose SSH session dropped burns a core instead of exiting.
++fn read_tty_until_idle(
++    mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
++    buffer: &mut [u8; TTY_BUFFER_SIZE],
++    parser: &mut Parser,
++) -> io::Result<Option<InternalEvent>> {
++    loop {
++        match read(buffer) {
++            Ok(0) => return Err(end_of_input()),
++            Ok(read_count) => {
++                parser.advance(&buffer[..read_count], read_count == TTY_BUFFER_SIZE);
++            }
++            // No more data to read at the moment. We will receive another event
++            // once more data is available to read.
++            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++            Err(e) => return Err(e),
++        }
++
++        if let Some(event) = parser.next() {
++            return Ok(Some(event));
++        }
++    }
++}
++
++/// EOF from the terminal: the reading end is gone, not merely idle.
++fn end_of_input() -> io::Error {
++    io::Error::new(io::ErrorKind::UnexpectedEof, "terminal input reached end of file")
++}
++
+ //
+ // Following `Parser` structure exists for two reasons:
+ //
+@@ -227,3 +243,88 @@ impl Iterator for Parser {
+         self.internal_events.pop_front()
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use std::io;
++
++    use super::{end_of_input, read_tty_until_idle, Parser, TTY_BUFFER_SIZE};
++
++    /// Reproduces a vanished PTY without a real one: the descriptor stays
++    /// readable and every read fails with `EIO`.
++    #[test]
++    fn tty_read_returns_eio_instead_of_spinning() {
++        let mut buffer = [0u8; TTY_BUFFER_SIZE];
++        let mut parser = Parser::default();
++        let mut reads = 0;
++
++        let result = read_tty_until_idle(
++            |_| {
++                reads += 1;
++                assert!(reads < 3, "terminal read was retried after EIO");
++                Err(io::Error::from_raw_os_error(5))
++            },
++            &mut buffer,
++            &mut parser,
++        );
++
++        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
++        assert_eq!(reads, 1);
++    }
++
++    #[test]
++    fn tty_read_returns_error_on_end_of_file() {
++        let mut buffer = [0u8; TTY_BUFFER_SIZE];
++        let mut parser = Parser::default();
++        let mut reads = 0;
++
++        let result = read_tty_until_idle(
++            |_| {
++                reads += 1;
++                assert!(reads < 3, "terminal read was retried after EOF");
++                Ok(0)
++            },
++            &mut buffer,
++            &mut parser,
++        );
++
++        assert_eq!(result.unwrap_err().kind(), end_of_input().kind());
++        assert_eq!(reads, 1);
++    }
++
++    #[test]
++    fn tty_read_stops_at_would_block() {
++        let mut buffer = [0u8; TTY_BUFFER_SIZE];
++        let mut parser = Parser::default();
++
++        let result = read_tty_until_idle(
++            |_| Err(io::Error::from(io::ErrorKind::WouldBlock)),
++            &mut buffer,
++            &mut parser,
++        );
++
++        assert!(matches!(result, Ok(None)));
++    }
++
++    #[test]
++    fn tty_read_retries_after_interrupt() {
++        let mut buffer = [0u8; TTY_BUFFER_SIZE];
++        let mut parser = Parser::default();
++        let mut reads = 0;
++
++        let result = read_tty_until_idle(
++            |_| {
++                reads += 1;
++                if reads == 1 {
++                    return Err(io::Error::from(io::ErrorKind::Interrupted));
++                }
++                Err(io::Error::from(io::ErrorKind::WouldBlock))
++            },
++            &mut buffer,
++            &mut parser,
++        );
++
++        assert!(matches!(result, Ok(None)));
++        assert_eq!(reads, 2);
++    }
++}
+-- 
+2.43.0
+
