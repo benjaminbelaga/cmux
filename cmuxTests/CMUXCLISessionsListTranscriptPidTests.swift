@@ -367,6 +367,9 @@ extension CMUXCLIErrorOutputRegressionTests {
         environment["CMUX_AGENT_HOOK_STATE_DIR"] = stateDir.path
         environment["CODEX_HOME"] = codexHome.path
 
+        // Keep fallback transcript discovery inside this synthetic fixture.
+        environment["HOME"] = root.path
+
         let base = ["sessions", "list", "--all", "--json", "--workspace", workspace.lowercased(),
                     "--surface", surface.lowercased(), "--cwd", repoDir.path]
         for (session, extra, expectedAgents) in [
