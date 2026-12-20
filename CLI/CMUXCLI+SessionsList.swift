@@ -142,6 +142,18 @@ extension CMUXCLI {
             stores.append(storePayload)
 
             for rawRecord in store.sessions.values {
+                // Workflow resolution can scan transcript directories. These
+                // filters only inspect fields it never changes, so discard
+                // unrelated records before paying that cost. Session IDs must
+                // still be checked after resolution because a workflow may
+                // resolve to a different native session ID.
+                guard workspaceFilter == nil || rawRecord.workspaceId.lowercased() == workspaceFilter else { continue }
+                guard surfaceFilter == nil || rawRecord.surfaceId.lowercased() == surfaceFilter else { continue }
+                if let cwdFilter {
+                    let cwd = (rawRecord.cwd ?? "").lowercased()
+                    let launchCwd = (rawRecord.launchCommand?.workingDirectory ?? "").lowercased()
+                    guard cwd.contains(cwdFilter) || launchCwd.contains(cwdFilter) else { continue }
+                }
                 let record = spec.name == "claude"
                     ? sessionsListResolvedClaudeWorkflowRecord(rawRecord, lookup: claudeTranscriptLookup)
                     : rawRecord

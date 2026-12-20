@@ -290,6 +290,35 @@ extension CMUXCLIErrorOutputRegressionTests {
         #expect(session["fork_command_available"] as? Bool == false)
         #expect(session["fork_supported"] as? Bool == false)
         #expect(session["fork_unavailable_reason"] as? String == "record_marked_non_restorable")
+
+        // Structural filters must retain the same ambiguous workflow record
+        // and must not treat a missing workspace, surface or cwd as a match.
+        let structuralCases: [([String], Int)] = [
+            (["--surface", "a2aecaa9-ee1c-4999-b7a9-ee4bb4cda5d8"], 1),
+            (["--workspace", "33b0d372-292e-42bf-97b6-e37cca79ab84"], 1),
+            (["--cwd", repoDir.path], 1),
+            (["--surface", "00000000-0000-0000-0000-000000000000"], 0),
+            (["--workspace", "00000000-0000-0000-0000-000000000000"], 0),
+            (["--cwd", "missing-unrelated-directory"], 0),
+        ]
+        for (filter, expectedCount) in structuralCases {
+            let filtered = runProcess(
+                executablePath: cliPath,
+                arguments: ["sessions", "list", "--agent", "claude", "--all", "--json"] + filter,
+                environment: environment,
+                timeout: cliProcessLivenessTimeout
+            )
+            #expect(!filtered.timedOut, Comment(rawValue: filtered.stdout))
+            #expect(filtered.status == 0, Comment(rawValue: filtered.stdout))
+            let bytes = try #require(filtered.stdout.data(using: .utf8))
+            let filteredObject = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let rows = try #require(filteredObject["sessions"] as? [[String: Any]])
+            #expect(rows.count == expectedCount)
+            if expectedCount == 1 {
+                #expect(rows.first?["session_id"] as? String == containerSessionId)
+                #expect(rows.first?["fork_supported"] as? Bool == false)
+            }
+        }
     }
 
     @Test func testSessionsListIgnoresOutOfRangeStoredPID() throws {
