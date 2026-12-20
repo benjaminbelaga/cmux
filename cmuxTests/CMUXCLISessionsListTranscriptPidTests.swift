@@ -321,6 +321,82 @@ extension CMUXCLIErrorOutputRegressionTests {
         }
     }
 
+    @Test func testStructuralFiltersKeepResolvedClaudeAliasAndCrossAgentAmbiguity() throws {
+        let cliPath = try bundledCLIPath()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cmux-session-alias-\(UUID().uuidString)", isDirectory: true)
+        let stateDir = root.appendingPathComponent("state", isDirectory: true)
+        let repoDir = root.appendingPathComponent("repo", isDirectory: true)
+        let claudeConfigDir = root.appendingPathComponent("claude-config", isDirectory: true)
+        let codexHome = root.appendingPathComponent("codex-home", isDirectory: true)
+        try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: codexHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let containerId = "aaaaaaaa-1111-1111-1111-aaaaaaaaaaaa"
+        let resolvedId = "bbbbbbbb-2222-2222-2222-bbbbbbbbbbbb"
+        let workspace = "33B0D372-292E-42BF-97B6-E37CCA79AB84"
+        let surface = "A2AECAA9-EE1C-4999-B7A9-EE4BB4CDA5D8"
+        let projectDir = claudeConfigDir.appendingPathComponent("projects", isDirectory: true)
+            .appendingPathComponent(expectedClaudeProjectSlug(repoDir.path), isDirectory: true)
+        let container = projectDir.appendingPathComponent(containerId, isDirectory: true)
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true)
+        try "{}\n".write(to: projectDir.appendingPathComponent("\(resolvedId).jsonl"),
+                         atomically: true, encoding: .utf8)
+
+        let claudeStore: [String: Any] = ["version": 1, "sessions": [containerId: [
+            "sessionId": containerId, "workspaceId": workspace, "surfaceId": surface,
+            "cwd": repoDir.path, "transcriptPath": container.path, "isRestorable": false,
+            "startedAt": 1_781_996_800.0, "updatedAt": 1_781_996_867.0,
+            "launchCommand": ["launcher": "claude", "executablePath": "/usr/local/bin/claude",
+                              "arguments": ["/usr/local/bin/claude"], "workingDirectory": repoDir.path,
+                              "environment": ["CLAUDE_CONFIG_DIR": claudeConfigDir.path], "source": "environment"]
+        ]]]
+        let codexStore: [String: Any] = ["version": 1, "sessions": [resolvedId: [
+            "sessionId": resolvedId, "workspaceId": workspace, "surfaceId": surface,
+            "cwd": repoDir.path, "startedAt": 1_781_996_800.0, "updatedAt": 1_781_996_867.0
+        ]]]
+        for (name, store) in [("claude", claudeStore), ("codex", codexStore)] {
+            let data = try JSONSerialization.data(withJSONObject: store)
+            try data.write(to: stateDir.appendingPathComponent("\(name)-hook-sessions.json"), options: .atomic)
+        }
+        var environment = ProcessInfo.processInfo.environment
+        for key in Array(environment.keys) where key.hasPrefix("CMUX_") { environment.removeValue(forKey: key) }
+        environment["CMUX_CLI_SENTRY_DISABLED"] = "1"
+        environment["CMUX_AGENT_HOOK_STATE_DIR"] = stateDir.path
+        environment["CODEX_HOME"] = codexHome.path
+
+        let base = ["sessions", "list", "--all", "--json", "--workspace", workspace.lowercased(),
+                    "--surface", surface.lowercased(), "--cwd", repoDir.path]
+        for (session, extra, expectedAgents) in [
+            (resolvedId, [String](), Set(["claude", "codex"])),
+            (containerId, [String](), Set(["claude"])),
+            (resolvedId, ["--agent", "codex"], Set(["codex"]))
+        ] {
+            let result = runProcess(executablePath: cliPath, arguments: base + ["--session", session] + extra,
+                                    environment: environment, timeout: cliProcessLivenessTimeout)
+            #expect(!result.timedOut, Comment(rawValue: result.stdout))
+            #expect(result.status == 0, Comment(rawValue: result.stdout))
+            let data = try #require(result.stdout.data(using: .utf8))
+            let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let rows = try #require(object["sessions"] as? [[String: Any]])
+            #expect(rows.count == expectedAgents.count)
+            #expect(Set(rows.compactMap { $0["agent"] as? String }) == expectedAgents)
+            #expect(rows.allSatisfy { $0["session_id"] as? String == resolvedId })
+        }
+        let missing = runProcess(executablePath: cliPath,
+            arguments: ["sessions", "list", "--all", "--json", "--session", resolvedId,
+                        "--surface", "00000000-0000-0000-0000-000000000000"],
+            environment: environment, timeout: cliProcessLivenessTimeout)
+        #expect(!missing.timedOut, Comment(rawValue: missing.stdout))
+        #expect(missing.status == 0, Comment(rawValue: missing.stdout))
+        let missingData = try #require(missing.stdout.data(using: .utf8))
+        let missingObject = try #require(JSONSerialization.jsonObject(with: missingData) as? [String: Any])
+        let missingRows = try #require(missingObject["sessions"] as? [[String: Any]])
+        #expect(missingRows.isEmpty)
+    }
+
     @Test func testSessionsListIgnoresOutOfRangeStoredPID() throws {
         let cliPath = try bundledCLIPath()
         let root = FileManager.default.temporaryDirectory
